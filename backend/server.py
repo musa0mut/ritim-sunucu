@@ -1,11 +1,13 @@
 import os
 import re
-from urllib.parse import parse_qs, urlparse
+import time
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import yt_dlp
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 app = FastAPI(title="Ritim Cloud Audio Backend")
 app.add_middleware(
@@ -26,6 +28,10 @@ INVIDIOUS_INSTANCES = [
     "https://invidious.nerdvpn.de",
     "https://yewtu.be",
 ]
+
+# target_url -> {"audioUrl": str, "ext": str, "title": str, "durationSec": int, "headers": dict, "ts": float}
+_STREAM_CACHE: dict[str, dict] = {}
+_CACHE_TTL_SEC = 1800
 
 
 def _extract_video_id(url: str) -> str | None:
@@ -69,11 +75,13 @@ def _resolve_with_ytdlp(target: str, player_clients: list[str] | None = None) ->
         audio_url = info.get("url")
         ext = info.get("ext") or "m4a"
         protocol = info.get("protocol") or ""
+        headers = dict(info.get("http_headers") or {})
         if not audio_url and info.get("requested_formats"):
             fmt = info["requested_formats"][0]
             audio_url = fmt.get("url")
             ext = fmt.get("ext") or ext
             protocol = fmt.get("protocol") or protocol
+            headers = dict(fmt.get("http_headers") or headers)
         if not audio_url or _is_hls_url(audio_url, ext, protocol):
             formats = info.get("formats") or []
             non_hls = [
@@ -86,6 +94,7 @@ def _resolve_with_ytdlp(target: str, player_clients: list[str] | None = None) ->
                 chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
                 audio_url = chosen["url"]
                 ext = chosen.get("ext") or "m4a"
+                headers = dict(chosen.get("http_headers") or headers)
             else:
                 raise RuntimeError("HLS olmayan ses akışı bağlantısı bulunamadı")
         return {
@@ -93,13 +102,14 @@ def _resolve_with_ytdlp(target: str, player_clients: list[str] | None = None) ->
             "ext": ext,
             "title": info.get("title") or "Parça",
             "durationSec": int(info.get("duration") or 0),
+            "headers": headers,
         }
 
 
 def _resolve_with_piped(video_id: str) -> dict | None:
     for base in PIPED_INSTANCES:
         try:
-            resp = httpx.get(f"{base}/streams/{video_id}", timeout=8.0, follow_redirects=True)
+            resp = httpx.get(f"{base}/streams/{video_id}", timeout=5.0, follow_redirects=True)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -119,6 +129,7 @@ def _resolve_with_piped(video_id: str) -> dict | None:
                 "ext": "m4a" if m4a_streams else "webm",
                 "title": data.get("title") or "Parça",
                 "durationSec": int(data.get("duration") or 0),
+                "headers": {},
             }
         except Exception as exc:
             print(f"Piped fallback failed ({base}): {exc}", flush=True)
@@ -128,7 +139,7 @@ def _resolve_with_piped(video_id: str) -> dict | None:
 def _resolve_with_invidious(video_id: str) -> dict | None:
     for base in INVIDIOUS_INSTANCES:
         try:
-            resp = httpx.get(f"{base}/api/v1/videos/{video_id}", timeout=8.0, follow_redirects=True)
+            resp = httpx.get(f"{base}/api/v1/videos/{video_id}", timeout=5.0, follow_redirects=True)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -151,6 +162,7 @@ def _resolve_with_invidious(video_id: str) -> dict | None:
                 "ext": "m4a" if m4a_formats else "webm",
                 "title": data.get("title") or "Parça",
                 "durationSec": int(data.get("lengthSeconds") or 0),
+                "headers": {},
             }
         except Exception as exc:
             print(f"Invidious fallback failed ({base}): {exc}", flush=True)
@@ -169,6 +181,53 @@ def _fetch_youtube_title(target: str) -> str | None:
     except Exception:
         pass
     return None
+
+
+def _resolve_upstream(target: str, force_refresh: bool = False) -> dict:
+    now = time.time()
+    cached = _STREAM_CACHE.get(target)
+    if not force_refresh and cached and (now - cached["ts"]) < _CACHE_TTL_SEC:
+        return cached
+
+    errors = []
+    for clients in (["android_vr", "ios"], ["tv_embedded", "mweb"], None):
+        try:
+            res = _resolve_with_ytdlp(target, clients)
+            res["ts"] = now
+            _STREAM_CACHE[target] = res
+            return res
+        except Exception as exc:
+            errors.append(str(exc))
+            print(f"yt-dlp resolve attempt ({clients}) failed: {exc}", flush=True)
+
+    video_id = _extract_video_id(target)
+    if video_id:
+        for resolver in (_resolve_with_piped, _resolve_with_invidious):
+            res = resolver(video_id)
+            if res:
+                res["ts"] = now
+                _STREAM_CACHE[target] = res
+                return res
+
+    title = _fetch_youtube_title(target)
+    if title:
+        try:
+            res = _resolve_with_ytdlp(f"scsearch1:{title}")
+            res["ts"] = now
+            _STREAM_CACHE[target] = res
+            return res
+        except Exception as exc:
+            errors.append(f"SoundCloud fallback: {exc}")
+            print(f"SoundCloud fallback failed: {exc}", flush=True)
+
+    last_err = errors[-1] if errors else "Bilinmeyen hata"
+    raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {last_err}")
+
+
+def _public_base_url(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}".rstrip("/")
 
 
 @app.get("/")
@@ -223,38 +282,69 @@ def search(q: str, limit: int = 15):
 
 
 @app.get("/resolve")
-def resolve(url: str):
+def resolve(request: Request, url: str):
     target = (url or "").strip()
     if not target:
         raise HTTPException(status_code=400, detail="url parametresi gerekli")
 
-    errors = []
-    for clients in (["android_vr", "ios"], ["tv_embedded", "mweb"], None):
+    resolved = _resolve_upstream(target)
+    proxy_url = f"{_public_base_url(request)}/stream?url={quote(target, safe='')}"
+    return {
+        "audioUrl": proxy_url,
+        "ext": resolved.get("ext") or "m4a",
+        "title": resolved.get("title") or "Parça",
+        "durationSec": int(resolved.get("durationSec") or 0),
+    }
+
+
+@app.get("/stream")
+async def stream(request: Request, url: str):
+    target = (url or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="url parametresi gerekli")
+
+    resolved = _resolve_upstream(target)
+    req_headers = dict(resolved.get("headers") or {})
+    if "range" in request.headers:
+        req_headers["Range"] = request.headers["range"]
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(30.0, read=None))
+    req = client.build_request("GET", resolved["audioUrl"], headers=req_headers)
+    upstream = await client.send(req, stream=True)
+
+    if upstream.status_code in (403, 410):
+        await upstream.aclose()
+        resolved = _resolve_upstream(target, force_refresh=True)
+        req_headers = dict(resolved.get("headers") or {})
+        if "range" in request.headers:
+            req_headers["Range"] = request.headers["range"]
+        req = client.build_request("GET", resolved["audioUrl"], headers=req_headers)
+        upstream = await client.send(req, stream=True)
+
+    if upstream.status_code >= 400:
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=upstream.status_code, detail=f"Akış hatası: HTTP {upstream.status_code}")
+
+    resp_headers = {"Accept-Ranges": "bytes"}
+    for h in ("content-type", "content-length", "content-range"):
+        if h in upstream.headers:
+            resp_headers[h] = upstream.headers[h]
+
+    async def body_iter():
         try:
-            return _resolve_with_ytdlp(target, clients)
-        except Exception as exc:
-            errors.append(str(exc))
-            print(f"yt-dlp resolve attempt ({clients}) failed: {exc}", flush=True)
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
 
-    video_id = _extract_video_id(target)
-    if video_id:
-        piped_res = _resolve_with_piped(video_id)
-        if piped_res:
-            return piped_res
-        inv_res = _resolve_with_invidious(video_id)
-        if inv_res:
-            return inv_res
-
-    title = _fetch_youtube_title(target)
-    if title:
-        try:
-            return _resolve_with_ytdlp(f"scsearch1:{title}")
-        except Exception as exc:
-            errors.append(f"SoundCloud fallback: {exc}")
-            print(f"SoundCloud fallback failed: {exc}", flush=True)
-
-    last_err = errors[-1] if errors else "Bilinmeyen hata"
-    raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {last_err}")
+    return StreamingResponse(
+        body_iter(),
+        status_code=upstream.status_code,
+        headers=resp_headers,
+        media_type=upstream.headers.get("content-type", "audio/mp4"),
+    )
 
 
 if __name__ == "__main__":
