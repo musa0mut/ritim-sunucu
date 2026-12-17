@@ -19,20 +19,18 @@ app.add_middleware(
 )
 
 CHUNK_SIZE = 65536
-STREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
 _RESOLVE_CACHE: dict[str, dict] = {}
 _CACHE_TTL_SEC = 1800
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
 ]
 
 INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
 ]
 
 
@@ -51,11 +49,6 @@ def _extract_video_id(url: str) -> str | None:
     return None
 
 
-def _is_hls(url: str, ext: str = "", protocol: str = "") -> bool:
-    u = (url or "").lower()
-    return ".m3u8" in u or "hls" in (protocol or "").lower() or "m3u8" in (protocol or "").lower() or (ext or "").lower() == "m4a" and ".m3u8" in u
-
-
 def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict:
     ydl_opts = {
         "quiet": True,
@@ -64,7 +57,8 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict
         "noplaylist": True,
         "geo_bypass": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 8,
+        "socket_timeout": 6,
+        "retries": 1,
     }
     if player_clients:
         ydl_opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
@@ -99,18 +93,28 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict
 
 def _extract_audio_sync(target: str) -> dict:
     last_err = None
-    for clients in (["android_vr", "tv_embedded"], ["android", "mweb", "web"]):
-        try:
-            return _ytdlp_extract(target, clients)
-        except Exception as exc:
-            last_err = exc
-            print(f"yt-dlp ({clients}) failed: {exc}", flush=True)
+    try:
+        return _ytdlp_extract(target, ["android_vr"])
+    except Exception as exc:
+        last_err = exc
+        print(f"yt-dlp (android_vr) failed: {exc}", flush=True)
+
+    # Fast fallback: SoundCloud via YouTube oEmbed title (typically < 2s)
+    try:
+        oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=3.0)
+        if oembed.status_code == 200:
+            title = (oembed.json().get("title") or "").strip()
+            if title:
+                return _ytdlp_extract(f"scsearch1:{title}")
+    except Exception as exc:
+        last_err = exc
+        print(f"SoundCloud fallback failed: {exc}", flush=True)
 
     video_id = _extract_video_id(target)
     if video_id:
         for base in PIPED_INSTANCES:
             try:
-                r = httpx.get(f"{base}/streams/{video_id}", timeout=4.0, follow_redirects=True)
+                r = httpx.get(f"{base}/streams/{video_id}", timeout=3.0, follow_redirects=True)
                 if r.status_code == 200:
                     streams = [s for s in (r.json().get("audioStreams") or []) if s.get("url") and ".m3u8" not in s["url"].lower()]
                     if streams:
@@ -121,7 +125,7 @@ def _extract_audio_sync(target: str) -> dict:
 
         for base in INVIDIOUS_INSTANCES:
             try:
-                r = httpx.get(f"{base}/api/v1/videos/{video_id}", timeout=4.0, follow_redirects=True)
+                r = httpx.get(f"{base}/api/v1/videos/{video_id}", timeout=3.0, follow_redirects=True)
                 if r.status_code == 200:
                     fmts = [f for f in (r.json().get("adaptiveFormats") or []) if (f.get("type") or "").startswith("audio/") and f.get("url") and ".m3u8" not in f["url"].lower()]
                     if fmts:
@@ -129,16 +133,6 @@ def _extract_audio_sync(target: str) -> dict:
                         return {"audio_url": best["url"], "headers": {}, "ts": time.time()}
             except Exception as exc:
                 print(f"Invidious ({base}) failed: {exc}", flush=True)
-
-    try:
-        oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=4.0)
-        if oembed.status_code == 200:
-            title = (oembed.json().get("title") or "").strip()
-            if title:
-                return _ytdlp_extract(f"scsearch1:{title}")
-    except Exception as exc:
-        last_err = exc
-        print(f"SoundCloud fallback failed: {exc}", flush=True)
 
     raise RuntimeError(str(last_err or "Ses akışı çözülemedi"))
 
@@ -149,9 +143,11 @@ async def _get_resolved(target: str, force_refresh: bool = False) -> dict:
     if not force_refresh and cached and (now - cached["ts"]) < _CACHE_TTL_SEC:
         return cached
     try:
-        res = await asyncio.to_thread(_extract_audio_sync, target)
+        res = await asyncio.wait_for(asyncio.to_thread(_extract_audio_sync, target), timeout=25.0)
         _RESOLVE_CACHE[target] = res
         return res
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Ses akışı çözümleme zaman aşımına uğradı")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {exc}")
 
@@ -175,7 +171,7 @@ def search(q: str, limit: int = 15):
         "noplaylist": True,
         "geo_bypass": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 15,
+        "socket_timeout": 10,
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
