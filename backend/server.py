@@ -122,6 +122,25 @@ def _clean_title(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _is_preview_stream(res: dict) -> bool:
+    """Detect 30s SoundCloud Go+ preview snippets by m3u8 EXTINF sum or Content-Length."""
+    try:
+        if res.get("is_hls"):
+            r = httpx.get(res["audio_url"], headers=res.get("headers") or {}, timeout=3.0, follow_redirects=True)
+            if r.status_code == 200:
+                durations = [float(x) for x in re.findall(r"#EXTINF:([0-9]+(?:\.[0-9]+)?)", r.text)]
+                if durations and sum(durations) < 45.0:
+                    return True
+        else:
+            r = httpx.head(res["audio_url"], headers=res.get("headers") or {}, timeout=3.0, follow_redirects=True)
+            cl = int(r.headers.get("content-length") or 0)
+            if 0 < cl < 900_000:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _soundcloud_fallback_sync(target: str) -> dict:
     oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=3.0)
     if oembed.status_code != 200:
@@ -143,14 +162,23 @@ def _soundcloud_fallback_sync(target: str) -> dict:
         info = ydl.extract_info(f"scsearch8:{title}", download=False)
         entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
 
-    # Prefer full-length tracks (>= 60s) over 30s Go+ previews
     full_tracks = [e for e in entries if (e.get("duration") or 0) >= 60]
     short_tracks = [e for e in entries if (e.get("duration") or 0) < 60]
+    first_preview: dict | None = None
+
     for e in full_tracks + short_tracks:
         try:
-            return _ytdlp_extract(e["url"], ignore_errors=False)
+            res = _ytdlp_extract(e["url"], ignore_errors=False)
+            if _is_preview_stream(res):
+                if first_preview is None:
+                    first_preview = res
+                continue
+            return res
         except Exception:
             continue
+
+    if first_preview is not None:
+        return first_preview
     raise RuntimeError("Ses akışı bağlantısı bulunamadı")
 
 
