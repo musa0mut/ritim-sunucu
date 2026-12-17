@@ -57,8 +57,8 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict
         "noplaylist": True,
         "geo_bypass": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 6,
-        "retries": 1,
+        "socket_timeout": 5,
+        "retries": 0,
     }
     if player_clients:
         ydl_opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
@@ -91,50 +91,14 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict
         return {"audio_url": audio_url, "headers": headers, "ts": time.time()}
 
 
-def _extract_audio_sync(target: str) -> dict:
-    last_err = None
-    try:
-        return _ytdlp_extract(target, ["android_vr"])
-    except Exception as exc:
-        last_err = exc
-        print(f"yt-dlp (android_vr) failed: {exc}", flush=True)
-
-    # Fast fallback: SoundCloud via YouTube oEmbed title (typically < 2s)
-    try:
-        oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=3.0)
-        if oembed.status_code == 200:
-            title = (oembed.json().get("title") or "").strip()
-            if title:
-                return _ytdlp_extract(f"scsearch1:{title}")
-    except Exception as exc:
-        last_err = exc
-        print(f"SoundCloud fallback failed: {exc}", flush=True)
-
-    video_id = _extract_video_id(target)
-    if video_id:
-        for base in PIPED_INSTANCES:
-            try:
-                r = httpx.get(f"{base}/streams/{video_id}", timeout=3.0, follow_redirects=True)
-                if r.status_code == 200:
-                    streams = [s for s in (r.json().get("audioStreams") or []) if s.get("url") and ".m3u8" not in s["url"].lower()]
-                    if streams:
-                        best = max(streams, key=lambda s: s.get("bitrate") or 0)
-                        return {"audio_url": best["url"], "headers": {}, "ts": time.time()}
-            except Exception as exc:
-                print(f"Piped ({base}) failed: {exc}", flush=True)
-
-        for base in INVIDIOUS_INSTANCES:
-            try:
-                r = httpx.get(f"{base}/api/v1/videos/{video_id}", timeout=3.0, follow_redirects=True)
-                if r.status_code == 200:
-                    fmts = [f for f in (r.json().get("adaptiveFormats") or []) if (f.get("type") or "").startswith("audio/") and f.get("url") and ".m3u8" not in f["url"].lower()]
-                    if fmts:
-                        best = max(fmts, key=lambda f: int(f.get("bitrate") or 0))
-                        return {"audio_url": best["url"], "headers": {}, "ts": time.time()}
-            except Exception as exc:
-                print(f"Invidious ({base}) failed: {exc}", flush=True)
-
-    raise RuntimeError(str(last_err or "Ses akışı çözülemedi"))
+def _soundcloud_fallback_sync(target: str) -> dict:
+    oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=3.0)
+    if oembed.status_code != 200:
+        raise RuntimeError(f"oEmbed HTTP {oembed.status_code}")
+    title = (oembed.json().get("title") or "").strip()
+    if not title:
+        raise RuntimeError("Parça başlığı alınamadı")
+    return _ytdlp_extract(f"scsearch1:{title}")
 
 
 async def _get_resolved(target: str, force_refresh: bool = False) -> dict:
@@ -142,14 +106,54 @@ async def _get_resolved(target: str, force_refresh: bool = False) -> dict:
     cached = _RESOLVE_CACHE.get(target)
     if not force_refresh and cached and (now - cached["ts"]) < _CACHE_TTL_SEC:
         return cached
+
+    last_err = None
     try:
-        res = await asyncio.wait_for(asyncio.to_thread(_extract_audio_sync, target), timeout=25.0)
+        res = await asyncio.wait_for(asyncio.to_thread(_ytdlp_extract, target, ["android_vr"]), timeout=7.0)
         _RESOLVE_CACHE[target] = res
         return res
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=504, detail="Ses akışı çözümleme zaman aşımına uğradı")
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {exc}")
+        last_err = exc
+        print(f"yt-dlp (android_vr) failed/timeout: {exc}", flush=True)
+
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_soundcloud_fallback_sync, target), timeout=8.0)
+        _RESOLVE_CACHE[target] = res
+        return res
+    except Exception as exc:
+        last_err = exc
+        print(f"SoundCloud fallback failed/timeout: {exc}", flush=True)
+
+    video_id = _extract_video_id(target)
+    if video_id:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as hc:
+            for base in PIPED_INSTANCES:
+                try:
+                    r = await hc.get(f"{base}/streams/{video_id}")
+                    if r.status_code == 200:
+                        streams = [s for s in (r.json().get("audioStreams") or []) if s.get("url") and ".m3u8" not in s["url"].lower()]
+                        if streams:
+                            best = max(streams, key=lambda s: s.get("bitrate") or 0)
+                            res = {"audio_url": best["url"], "headers": {}, "ts": time.time()}
+                            _RESOLVE_CACHE[target] = res
+                            return res
+                except Exception as exc:
+                    last_err = exc
+
+            for base in INVIDIOUS_INSTANCES:
+                try:
+                    r = await hc.get(f"{base}/api/v1/videos/{video_id}")
+                    if r.status_code == 200:
+                        fmts = [f for f in (r.json().get("adaptiveFormats") or []) if (f.get("type") or "").startswith("audio/") and f.get("url") and ".m3u8" not in f["url"].lower()]
+                        if fmts:
+                            best = max(fmts, key=lambda f: int(f.get("bitrate") or 0))
+                            res = {"audio_url": best["url"], "headers": {}, "ts": time.time()}
+                            _RESOLVE_CACHE[target] = res
+                            return res
+                except Exception as exc:
+                    last_err = exc
+
+    raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {last_err}")
 
 
 @app.get("/")
