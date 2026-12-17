@@ -1,4 +1,6 @@
+import asyncio
 import os
+import time
 
 import httpx
 import yt_dlp
@@ -16,6 +18,50 @@ app.add_middleware(
 
 CHUNK_SIZE = 65536
 STREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+_RESOLVE_CACHE: dict[str, dict] = {}
+_CACHE_TTL_SEC = 1800
+
+
+def _extract_audio_sync(target: str) -> dict:
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "noplaylist": True,
+        "geo_bypass": True,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 15,
+        "extractor_args": {"youtube": {"player_client": ["android", "mweb", "web"]}},
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        audio_url = (info or {}).get("url")
+        if not audio_url and (info or {}).get("requested_formats"):
+            audio_url = info["requested_formats"][0].get("url")
+        if not audio_url:
+            raise RuntimeError("Ses akışı bağlantısı bulunamadı")
+        return {
+            "audio_url": audio_url,
+            "headers": dict((info or {}).get("http_headers") or {}),
+            "ts": time.time(),
+        }
+
+
+async def _get_resolved(target: str, force_refresh: bool = False) -> dict:
+    now = time.time()
+    cached = _RESOLVE_CACHE.get(target)
+    if not force_refresh and cached and (now - cached["ts"]) < _CACHE_TTL_SEC:
+        return cached
+    try:
+        res = await asyncio.to_thread(_extract_audio_sync, target)
+        _RESOLVE_CACHE[target] = res
+        return res
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {exc}")
 
 
 @app.get("/")
@@ -74,40 +120,26 @@ async def resolve(request: Request, url: str):
     if not target:
         raise HTTPException(status_code=400, detail="url parametresi gerekli")
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "noplaylist": True,
-        "geo_bypass": True,
-        "source_address": "0.0.0.0",
-        "socket_timeout": 15,
-        "extractor_args": {"youtube": {"player_client": ["android", "mweb", "web"]}},
-    }
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target, download=False)
-            if info and "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            audio_url = (info or {}).get("url")
-            if not audio_url and (info or {}).get("requested_formats"):
-                audio_url = info["requested_formats"][0].get("url")
-            if not audio_url:
-                raise HTTPException(status_code=502, detail="Ses akışı bağlantısı bulunamadı")
-            upstream_headers = dict((info or {}).get("http_headers") or {})
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Çözümleme hatası: {exc}")
-
+    resolved = await _get_resolved(target)
+    upstream_headers = dict(resolved["headers"])
     if "range" in request.headers:
         upstream_headers["Range"] = request.headers["range"]
 
     client = httpx.AsyncClient(follow_redirects=True, timeout=STREAM_TIMEOUT)
     try:
-        req = client.build_request("GET", audio_url, headers=upstream_headers)
+        req = client.build_request("GET", resolved["audio_url"], headers=upstream_headers)
         upstream = await client.send(req, stream=True)
+        if upstream.status_code in (403, 410):
+            await upstream.aclose()
+            resolved = await _get_resolved(target, force_refresh=True)
+            upstream_headers = dict(resolved["headers"])
+            if "range" in request.headers:
+                upstream_headers["Range"] = request.headers["range"]
+            req = client.build_request("GET", resolved["audio_url"], headers=upstream_headers)
+            upstream = await client.send(req, stream=True)
+    except HTTPException:
+        await client.aclose()
+        raise
     except Exception as exc:
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"Akış bağlantı hatası: {exc}")
