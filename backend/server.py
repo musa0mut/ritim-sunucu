@@ -51,10 +51,11 @@ def _extract_video_id(url: str) -> str | None:
     return None
 
 
-def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict:
+def _ytdlp_extract(target: str, player_clients: list[str] | None = None, ignore_errors: bool = False) -> dict:
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "ignoreerrors": ignore_errors,
         "format": "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[protocol!*=m3u8]/bestaudio/best",
         "noplaylist": True,
         "geo_bypass": True,
@@ -67,30 +68,30 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None) -> dict
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target, download=False)
-        if info and "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        audio_url = (info or {}).get("url")
-        headers = dict((info or {}).get("http_headers") or {})
-        if not audio_url and (info or {}).get("requested_formats"):
-            fmt = info["requested_formats"][0]
-            audio_url = fmt.get("url")
-            headers = dict(fmt.get("http_headers") or headers)
-        if not audio_url or ".m3u8" in audio_url.lower():
-            formats = (info or {}).get("formats") or []
-            non_hls = [
-                f for f in formats
-                if f.get("url")
-                and f.get("acodec") not in (None, "none")
-                and ".m3u8" not in f.get("url", "").lower()
-                and "m3u8" not in (f.get("protocol") or "").lower()
-            ]
-            if non_hls:
-                chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
-                audio_url = chosen["url"]
-                headers = dict(chosen.get("http_headers") or headers)
-        if not audio_url:
-            raise RuntimeError("Ses akışı bağlantısı bulunamadı")
-        return {"audio_url": audio_url, "headers": headers, "ts": time.time()}
+        entries = [e for e in (info.get("entries") or []) if e] if info and "entries" in info else ([info] if info else [])
+        for entry in entries:
+            audio_url = entry.get("url")
+            headers = dict(entry.get("http_headers") or {})
+            if not audio_url and entry.get("requested_formats"):
+                fmt = entry["requested_formats"][0]
+                audio_url = fmt.get("url")
+                headers = dict(fmt.get("http_headers") or headers)
+            if not audio_url or ".m3u8" in audio_url.lower():
+                formats = entry.get("formats") or []
+                non_hls = [
+                    f for f in formats
+                    if f.get("url")
+                    and f.get("acodec") not in (None, "none")
+                    and ".m3u8" not in f.get("url", "").lower()
+                    and "m3u8" not in (f.get("protocol") or "").lower()
+                ]
+                if non_hls:
+                    chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
+                    audio_url = chosen["url"]
+                    headers = dict(chosen.get("http_headers") or headers)
+            if audio_url and ".m3u8" not in audio_url.lower():
+                return {"audio_url": audio_url, "headers": headers, "ts": time.time()}
+        raise RuntimeError("Ses akışı bağlantısı bulunamadı")
 
 
 def _soundcloud_fallback_sync(target: str) -> dict:
@@ -100,7 +101,7 @@ def _soundcloud_fallback_sync(target: str) -> dict:
     title = (oembed.json().get("title") or "").strip()
     if not title:
         raise RuntimeError("Parça başlığı alınamadı")
-    return _ytdlp_extract(f"scsearch1:{title}")
+    return _ytdlp_extract(f"scsearch5:{title}", ignore_errors=True)
 
 
 async def _try_piped(video_id: str) -> dict:
