@@ -126,13 +126,13 @@ def _is_preview_stream(res: dict) -> bool:
     """Detect 30s SoundCloud Go+ preview snippets by m3u8 EXTINF sum or Content-Length."""
     try:
         if res.get("is_hls"):
-            r = httpx.get(res["audio_url"], headers=res.get("headers") or {}, timeout=3.0, follow_redirects=True)
+            r = httpx.get(res["audio_url"], headers=res.get("headers") or {}, timeout=2.0, follow_redirects=True)
             if r.status_code == 200:
                 durations = [float(x) for x in re.findall(r"#EXTINF:([0-9]+(?:\.[0-9]+)?)", r.text)]
                 if durations and sum(durations) < 45.0:
                     return True
         else:
-            r = httpx.head(res["audio_url"], headers=res.get("headers") or {}, timeout=3.0, follow_redirects=True)
+            r = httpx.head(res["audio_url"], headers=res.get("headers") or {}, timeout=2.0, follow_redirects=True)
             cl = int(r.headers.get("content-length") or 0)
             if 0 < cl < 900_000:
                 return True
@@ -159,7 +159,7 @@ def _soundcloud_fallback_sync(target: str) -> dict:
         "socket_timeout": 5,
     }
     with yt_dlp.YoutubeDL(flat_opts) as ydl:
-        info = ydl.extract_info(f"scsearch8:{title}", download=False)
+        info = ydl.extract_info(f"scsearch3:{title}", download=False)
         entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
 
     full_tracks = [e for e in entries if (e.get("duration") or 0) >= 60]
