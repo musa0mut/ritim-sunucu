@@ -21,7 +21,7 @@ app.add_middleware(
 CHUNK_SIZE = 65536
 STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
 _RESOLVE_CACHE: dict[str, dict] = {}
-_CACHE_TTL_SEC = 90
+_CACHE_TTL_SEC = 300
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
@@ -123,14 +123,32 @@ def _clean_title(title: str) -> str:
 
 
 def _soundcloud_fallback_sync(target: str) -> dict:
-    oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=5.0)
+    oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=3.0)
     if oembed.status_code != 200:
         raise RuntimeError(f"oEmbed HTTP {oembed.status_code}")
     raw_title = (oembed.json().get("title") or "").strip()
     title = _clean_title(raw_title) or raw_title
     if not title:
         raise RuntimeError("Parça başlığı alınamadı")
-    return _ytdlp_extract(f"scsearch8:{title}", ignore_errors=True)
+
+    flat_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 5,
+    }
+    with yt_dlp.YoutubeDL(flat_opts) as ydl:
+        info = ydl.extract_info(f"scsearch4:{title}", download=False)
+        entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
+
+    for e in entries:
+        try:
+            return _ytdlp_extract(e["url"], ignore_errors=False)
+        except Exception:
+            continue
+    raise RuntimeError("Ses akışı bağlantısı bulunamadı")
 
 
 async def _try_piped(video_id: str) -> dict:
@@ -169,16 +187,23 @@ async def _get_resolved(target: str, force_refresh: bool = False) -> dict:
     if not force_refresh and cached and (now - cached["ts"]) < _CACHE_TTL_SEC:
         return cached
 
+    errors = []
+    # Fast path: SoundCloud via oEmbed (avoids Render 0.1 vCPU contention with YouTube)
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_soundcloud_fallback_sync, target), timeout=10.0)
+        _RESOLVE_CACHE[target] = res
+        return res
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+
     tasks = [
-        asyncio.create_task(asyncio.wait_for(asyncio.to_thread(_ytdlp_extract, target, ["android_vr"]), timeout=12.0)),
-        asyncio.create_task(asyncio.wait_for(asyncio.to_thread(_soundcloud_fallback_sync, target), timeout=15.0)),
+        asyncio.create_task(asyncio.wait_for(asyncio.to_thread(_ytdlp_extract, target, ["android_vr"]), timeout=10.0)),
     ]
     video_id = _extract_video_id(target)
     if video_id:
-        tasks.append(asyncio.create_task(asyncio.wait_for(_try_piped(video_id), timeout=10.0)))
-        tasks.append(asyncio.create_task(asyncio.wait_for(_try_invidious(video_id), timeout=10.0)))
+        tasks.append(asyncio.create_task(asyncio.wait_for(_try_piped(video_id), timeout=6.0)))
+        tasks.append(asyncio.create_task(asyncio.wait_for(_try_invidious(video_id), timeout=6.0)))
 
-    errors = []
     try:
         for fut in asyncio.as_completed(tasks):
             try:
