@@ -140,10 +140,13 @@ def _soundcloud_fallback_sync(target: str) -> dict:
         "socket_timeout": 5,
     }
     with yt_dlp.YoutubeDL(flat_opts) as ydl:
-        info = ydl.extract_info(f"scsearch4:{title}", download=False)
+        info = ydl.extract_info(f"scsearch8:{title}", download=False)
         entries = [e for e in (info.get("entries") or []) if e and e.get("url")]
 
-    for e in entries:
+    # Prefer full-length tracks (>= 60s) over 30s Go+ previews
+    full_tracks = [e for e in entries if (e.get("duration") or 0) >= 60]
+    short_tracks = [e for e in entries if (e.get("duration") or 0) < 60]
+    for e in full_tracks + short_tracks:
         try:
             return _ytdlp_extract(e["url"], ignore_errors=False)
         except Exception:
