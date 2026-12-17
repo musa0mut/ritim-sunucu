@@ -43,11 +43,18 @@ def _extract_video_id(url: str) -> str | None:
     return None
 
 
+def _is_hls_url(url: str, ext: str = "", protocol: str = "") -> bool:
+    u = (url or "").lower()
+    e = (ext or "").lower()
+    p = (protocol or "").lower()
+    return ".m3u8" in u or "hls" in p or "m3u8" in p or e == "m3u8" or "manifest/hls" in u
+
+
 def _resolve_with_ytdlp(target: str, player_clients: list[str] | None = None) -> dict:
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[protocol!*=m3u8]/best[protocol!*=m3u8]",
         "noplaylist": True,
         "geo_bypass": True,
         "source_address": "0.0.0.0",
@@ -60,13 +67,30 @@ def _resolve_with_ytdlp(target: str, player_clients: list[str] | None = None) ->
         if "entries" in info and info["entries"]:
             info = info["entries"][0]
         audio_url = info.get("url")
+        ext = info.get("ext") or "m4a"
+        protocol = info.get("protocol") or ""
         if not audio_url and info.get("requested_formats"):
-            audio_url = info["requested_formats"][0].get("url")
-        if not audio_url:
-            raise RuntimeError("Ses akışı bağlantısı bulunamadı")
+            fmt = info["requested_formats"][0]
+            audio_url = fmt.get("url")
+            ext = fmt.get("ext") or ext
+            protocol = fmt.get("protocol") or protocol
+        if not audio_url or _is_hls_url(audio_url, ext, protocol):
+            formats = info.get("formats") or []
+            non_hls = [
+                f for f in formats
+                if f.get("url")
+                and f.get("acodec") not in (None, "none")
+                and not _is_hls_url(f.get("url", ""), f.get("ext", ""), f.get("protocol", ""))
+            ]
+            if non_hls:
+                chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
+                audio_url = chosen["url"]
+                ext = chosen.get("ext") or "m4a"
+            else:
+                raise RuntimeError("HLS olmayan ses akışı bağlantısı bulunamadı")
         return {
             "audioUrl": audio_url,
-            "ext": info.get("ext") or "m4a",
+            "ext": ext,
             "title": info.get("title") or "Parça",
             "durationSec": int(info.get("duration") or 0),
         }
@@ -79,7 +103,10 @@ def _resolve_with_piped(video_id: str) -> dict | None:
             if resp.status_code != 200:
                 continue
             data = resp.json()
-            streams = data.get("audioStreams") or []
+            streams = [
+                s for s in (data.get("audioStreams") or [])
+                if s.get("url") and not _is_hls_url(s.get("url", ""))
+            ]
             if not streams:
                 continue
             m4a_streams = [s for s in streams if "mp4" in (s.get("mimeType") or "").lower() or s.get("format") == "M4A"]
@@ -106,7 +133,12 @@ def _resolve_with_invidious(video_id: str) -> dict | None:
                 continue
             data = resp.json()
             formats = data.get("adaptiveFormats") or []
-            audio_formats = [f for f in formats if (f.get("type") or "").startswith("audio/")]
+            audio_formats = [
+                f for f in formats
+                if (f.get("type") or "").startswith("audio/")
+                and f.get("url")
+                and not _is_hls_url(f.get("url", ""))
+            ]
             if not audio_formats:
                 continue
             m4a_formats = [f for f in audio_formats if "mp4" in (f.get("type") or "").lower()]
