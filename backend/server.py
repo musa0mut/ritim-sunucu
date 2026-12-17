@@ -8,7 +8,7 @@ import httpx
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 
 app = FastAPI(title="Ritim Cloud Audio Backend")
 app.add_middleware(
@@ -25,14 +25,12 @@ _CACHE_TTL_SEC = 1800
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
 ]
 
 INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
 ]
 
 
@@ -49,6 +47,12 @@ def _extract_video_id(url: str) -> str | None:
         if match:
             return match.group(2)
     return None
+
+
+def _is_hls(url: str, protocol: str = "") -> bool:
+    u = (url or "").lower()
+    p = (protocol or "").lower()
+    return ".m3u8" in u or "m3u8" in p or "hls" in p
 
 
 def _ytdlp_extract(target: str, player_clients: list[str] | None = None, ignore_errors: bool = False) -> dict:
@@ -69,39 +73,64 @@ def _ytdlp_extract(target: str, player_clients: list[str] | None = None, ignore_
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target, download=False)
         entries = [e for e in (info.get("entries") or []) if e] if info and "entries" in info else ([info] if info else [])
+
+        # First pass: prefer non-HLS progressive stream
         for entry in entries:
             audio_url = entry.get("url")
             headers = dict(entry.get("http_headers") or {})
-            if not audio_url and entry.get("requested_formats"):
-                fmt = entry["requested_formats"][0]
-                audio_url = fmt.get("url")
-                headers = dict(fmt.get("http_headers") or headers)
-            if not audio_url or ".m3u8" in audio_url.lower():
-                formats = entry.get("formats") or []
-                non_hls = [
-                    f for f in formats
-                    if f.get("url")
-                    and f.get("acodec") not in (None, "none")
-                    and ".m3u8" not in f.get("url", "").lower()
-                    and "m3u8" not in (f.get("protocol") or "").lower()
-                ]
-                if non_hls:
-                    chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
-                    audio_url = chosen["url"]
-                    headers = dict(chosen.get("http_headers") or headers)
-            if audio_url and ".m3u8" not in audio_url.lower():
-                return {"audio_url": audio_url, "headers": headers, "ts": time.time()}
+            proto = entry.get("protocol") or ""
+            if audio_url and not _is_hls(audio_url, proto):
+                return {"audio_url": audio_url, "headers": headers, "is_hls": False, "ts": time.time()}
+            formats = entry.get("formats") or []
+            non_hls = [
+                f for f in formats
+                if f.get("url")
+                and f.get("acodec") not in (None, "none")
+                and not _is_hls(f.get("url", ""), f.get("protocol", ""))
+            ]
+            if non_hls:
+                chosen = max(non_hls, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
+                return {
+                    "audio_url": chosen["url"],
+                    "headers": dict(chosen.get("http_headers") or headers),
+                    "is_hls": False,
+                    "ts": time.time(),
+                }
+
+        # Second pass: allow HLS (.m3u8) stream (ExoPlayer has media3-exoplayer-hls)
+        for entry in entries:
+            audio_url = entry.get("url")
+            headers = dict(entry.get("http_headers") or {})
+            if audio_url:
+                return {"audio_url": audio_url, "headers": headers, "is_hls": True, "ts": time.time()}
+            formats = [f for f in (entry.get("formats") or []) if f.get("url") and f.get("acodec") not in (None, "none")]
+            if formats:
+                chosen = max(formats, key=lambda f: (f.get("vcodec") == "none", f.get("abr") or 0))
+                return {
+                    "audio_url": chosen["url"],
+                    "headers": dict(chosen.get("http_headers") or headers),
+                    "is_hls": True,
+                    "ts": time.time(),
+                }
+
         raise RuntimeError("Ses akışı bağlantısı bulunamadı")
+
+
+def _clean_title(title: str) -> str:
+    cleaned = re.sub(r"\b(official\s*(video|audio|music\s*video|lyric\s*video)|4k\s*remaster|lyrics?)\b", " ", title, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[\(\)\[\]\|/]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _soundcloud_fallback_sync(target: str) -> dict:
     oembed = httpx.get("https://www.youtube.com/oembed", params={"url": target, "format": "json"}, timeout=5.0)
     if oembed.status_code != 200:
         raise RuntimeError(f"oEmbed HTTP {oembed.status_code}")
-    title = (oembed.json().get("title") or "").strip()
+    raw_title = (oembed.json().get("title") or "").strip()
+    title = _clean_title(raw_title) or raw_title
     if not title:
         raise RuntimeError("Parça başlığı alınamadı")
-    return _ytdlp_extract(f"scsearch5:{title}", ignore_errors=True)
+    return _ytdlp_extract(f"scsearch8:{title}", ignore_errors=True)
 
 
 async def _try_piped(video_id: str) -> dict:
@@ -110,10 +139,10 @@ async def _try_piped(video_id: str) -> dict:
             try:
                 r = await hc.get(f"{base}/streams/{video_id}")
                 if r.status_code == 200:
-                    streams = [s for s in (r.json().get("audioStreams") or []) if s.get("url") and ".m3u8" not in s["url"].lower()]
+                    streams = [s for s in (r.json().get("audioStreams") or []) if s.get("url")]
                     if streams:
                         best = max(streams, key=lambda s: s.get("bitrate") or 0)
-                        return {"audio_url": best["url"], "headers": {}, "ts": time.time()}
+                        return {"audio_url": best["url"], "headers": {}, "is_hls": _is_hls(best["url"]), "ts": time.time()}
             except Exception:
                 pass
     raise RuntimeError("Piped yanıt vermedi")
@@ -125,10 +154,10 @@ async def _try_invidious(video_id: str) -> dict:
             try:
                 r = await hc.get(f"{base}/api/v1/videos/{video_id}")
                 if r.status_code == 200:
-                    fmts = [f for f in (r.json().get("adaptiveFormats") or []) if (f.get("type") or "").startswith("audio/") and f.get("url") and ".m3u8" not in f["url"].lower()]
+                    fmts = [f for f in (r.json().get("adaptiveFormats") or []) if (f.get("type") or "").startswith("audio/") and f.get("url")]
                     if fmts:
                         best = max(fmts, key=lambda f: int(f.get("bitrate") or 0))
-                        return {"audio_url": best["url"], "headers": {}, "ts": time.time()}
+                        return {"audio_url": best["url"], "headers": {}, "is_hls": _is_hls(best["url"]), "ts": time.time()}
             except Exception:
                 pass
     raise RuntimeError("Invidious yanıt vermedi")
@@ -223,6 +252,9 @@ async def resolve(request: Request, url: str):
         raise HTTPException(status_code=400, detail="url parametresi gerekli")
 
     resolved = await _get_resolved(target)
+    if resolved.get("is_hls"):
+        return RedirectResponse(url=resolved["audio_url"], status_code=302)
+
     upstream_headers = dict(resolved["headers"])
     if "range" in request.headers:
         upstream_headers["Range"] = request.headers["range"]
@@ -234,6 +266,9 @@ async def resolve(request: Request, url: str):
         if upstream.status_code in (403, 410):
             await upstream.aclose()
             resolved = await _get_resolved(target, force_refresh=True)
+            if resolved.get("is_hls"):
+                await client.aclose()
+                return RedirectResponse(url=resolved["audio_url"], status_code=302)
             upstream_headers = dict(resolved["headers"])
             if "range" in request.headers:
                 upstream_headers["Range"] = request.headers["range"]
