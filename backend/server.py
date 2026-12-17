@@ -21,7 +21,7 @@ app.add_middleware(
 CHUNK_SIZE = 65536
 STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
 _RESOLVE_CACHE: dict[str, dict] = {}
-_CACHE_TTL_SEC = 1800
+_CACHE_TTL_SEC = 90
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
@@ -253,6 +253,10 @@ async def resolve(request: Request, url: str):
 
     resolved = await _get_resolved(target)
     if resolved.get("is_hls"):
+        async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as hc:
+            chk = await hc.get(resolved["audio_url"], headers=dict(resolved["headers"]))
+            if chk.status_code in (403, 410):
+                resolved = await _get_resolved(target, force_refresh=True)
         return RedirectResponse(url=resolved["audio_url"], status_code=302)
 
     upstream_headers = dict(resolved["headers"])
